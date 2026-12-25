@@ -1,6 +1,6 @@
-"""用 2021-2025 年数据拟合 6 个最关键、又无法直接观测的参数。
+"""用 2022-2025 年数据拟合无法直接观测的参数；2026 年数据不参与，留作检验。
 
-运行：python dsge/china_calibrate.py（约 1 分钟）。结果已四舍五入写入 ChinaParams。
+运行：python dsge/china_calibrate.py（不到 1 分钟）。结果已四舍五入写入 ChinaParams 和 TREND。
 """
 
 import os
@@ -11,39 +11,12 @@ from multiprocessing import Pool
 import numpy as np
 from scipy.optimize import least_squares
 
+import china_data as data
 from china_model import ChinaParams, simulate
 
-TREND = 0.05    # 年趋势增速：据此“房价跌 + 科技 10%”情景 2022-2025 年均增 4.5%，接近实际的约 4.6%
-GDP21, GDP25 = 117.4, 140.19    # 名义 GDP，万亿元
-
-
-def house_price_path(periods, annual=0.13, total=0.38):
-    """每年跌 annual，直到累计跌幅达到 total，之后走平。"""
-    years = np.arange(1, periods + 1) / 4
-    return np.maximum((1 - annual) ** years, 1 - total)
-
-
-def tech_path(periods, growth, trend=TREND):
-    """科技部门实际产出年增 growth，折算成相对趋势的水平。"""
-    return ((1 + growth) / (1 + trend)) ** (np.arange(1, periods + 1) / 4)
-
-
-def ratio_change(v25, v21):
-    """占 GDP 比重的对数变化 (%)。"""
-    return 100 * np.log(v25 / GDP25 / (v21 / GDP21))
-
-
-# 指标: (数据, 允许误差)
-DATA = {
-    "房地产开发投资/GDP, 2025": (ratio_change(8.28, 14.76), 8),
-    "土地出让收入/GDP, 2025": (ratio_change(4.15, 8.7), 10),
-    "新房销售额/GDP, 2025": (ratio_change(8.39, 18.19), 10),
-    "房贷余额/GDP, 2025 年末": (ratio_change(37.01, 38.32), 5),
-    "居民消费/GDP, 2024": (100 * np.log(39.9 / 38.2), 2),
-    "通胀(平减指数)较 2% 的偏离, 2024": (-2.8, 0.7),
-    "通胀(平减指数)较 2% 的偏离, 2025": (-3.0, 0.7),
-    "5 年期 LPR 变化, 2025 年末": (-1.15, 0.4),
-}
+TREND = 0.0505      # [拟合] 没有房地产下行、科技也只随大盘增长时的年增速
+INFLATION_TARGET = 2.0
+LPR_BASE = data.LPR_2021
 
 
 def annual(series, year):
@@ -52,44 +25,76 @@ def annual(series, year):
     return 100 * np.log(np.mean(series[k + 1:k + 5]) / series[0])
 
 
-def model_moments(r):
-    land = r["q"] * r["Ih"] - r["X"]
-    debt = r["b"] / r["Y"]
-    inflation = lambda y: 400 * np.log(np.mean(r["pi"][4 * (y - 2022) + 1:4 * (y - 2022) + 5]))
-    values = [annual(r["X"] / r["Y"], 2025), annual(land / r["Y"], 2025),
-              annual(r["q"] * r["Ih"] / r["Y"], 2025), 100 * np.log(debt[16] / debt[0]),
-              annual(r["C"] / r["Y"], 2024), inflation(2024), inflation(2025),
-              400 * np.log(r["R"][16] / r["R"][0])]
-    return dict(zip(DATA, values))
+def growth(r, year, trend=TREND):
+    """模型的 GDP 实际增速 (%)。"""
+    before = annual(r["Y"], year - 1) if year > 2022 else 0.0
+    return 100 * trend + annual(r["Y"], year) - before
 
 
-NAMES = ["wealth_pref", "calvo", "phi_pi", "rho_r", "kappa_h", "rho_b"]
-LOW = np.array([0.0, 0.80, 1.05, 0.80, 1.0, 0.85])
-HIGH = np.array([0.04, 0.95, 2.50, 0.98, 20.0, 0.98])
+def inflation(r, year):
+    k = 4 * (year - 2022)
+    return INFLATION_TARGET + 400 * np.log(np.mean(r["pi"][k + 1:k + 5]))
+
+
+def rate_change(r, year):
+    return 400 * np.log(r["R"][4 * (year - 2021)] / r["R"][0])
+
+
+def year_end_ratio(r, name, year):
+    k = 4 * (year - 2021)
+    return 100 * np.log(r[name][k] / r["Y"][k] / (r[name][0] / r["Y"][0]))
+
+
+def data_ratio(series, base, year):
+    """数据中某项占名义 GDP 比重相对 2021 年的对数变化 (%)。"""
+    k = year - 2022
+    return 100 * np.log(series[k] / data.NOMINAL_GDP[k] / (base / data.NOMINAL_GDP_2021))
+
+
+def backtest_paths(periods, trend=TREND):
+    return {"q": data.house_price_path(periods), "X": data.investment_path(periods, trend),
+            "YT": data.tech_path(periods, trend)}
+
+
+NAMES = ["wealth_pref", "calvo", "rho_r", "rho_b", "trend"]
+LOW = np.array([0.0, 0.75, 0.70, 0.80, 0.035])
+HIGH = np.array([0.04, 0.95, 0.985, 0.985, 0.065])
+FIT_YEARS = range(2022, 2026)
 
 
 def objective(u):
-    params = ChinaParams(**dict(zip(NAMES, LOW + (HIGH - LOW) * u)))
+    values = dict(zip(NAMES, LOW + (HIGH - LOW) * u))
+    trend = values.pop("trend")
     try:
-        r = simulate(params, 16, house_price_path(16), tech_path(16, 0.10))
-    except RuntimeError:
-        return np.full(len(DATA), 50.0)
-    m = model_moments(r)
-    return np.array([(m[k] - d) / tol for k, (d, tol) in DATA.items()])
+        r = simulate(ChinaParams(**values), 16, backtest_paths(16, trend), horizon=250)
+    except (RuntimeError, AssertionError):
+        return np.full(14, 50.0)
+    gaps = [(np.mean([growth(r, y, trend) for y in FIT_YEARS]) - data.GDP_GROWTH[:4].mean()) / 0.1]
+    gaps += [(annual(r["C"] / r["Y"], 2024)
+              - 100 * np.log(data.CONSUMPTION_SHARE[2024] / data.CONSUMPTION_SHARE[2021])) / 2]
+    for y in FIT_YEARS:
+        k = y - 2022
+        gaps += [(inflation(r, y) - data.DEFLATOR[k]) / 0.7,
+                 (rate_change(r, y) - (data.LPR[k] - LPR_BASE)) / 0.3,
+                 (year_end_ratio(r, "b", y) - data_ratio(data.MORTGAGE, data.MORTGAGE_2021, y)) / 4]
+    return np.array(gaps)
+
+
+def fit(start, pool_map=map):
+    def jac(u):
+        h = np.where(u < 0.98, 0.01, -0.01)
+        base, *moved = pool_map(objective, [u] + [u + d for d in np.diag(h)])
+        return np.array([(f - base) / hi for f, hi in zip(moved, h)]).T
+
+    return least_squares(objective, start, jac=jac, bounds=(0, 1), max_nfev=10)
 
 
 def main():
-    start = np.array([0.25, 0.15, 0.4, 0.95, 0.25, 0.6])
     with Pool() as pool:
-        def jac(u):
-            h = np.where(u < 0.98, 0.01, -0.01)
-            base, *moved = pool.map(objective, [u] + [u + d for d in np.diag(h)])
-            return np.array([(f - base) / hi for f, hi in zip(moved, h)]).T
-
-        fit = least_squares(objective, start, jac=jac, bounds=(0, 1), max_nfev=8)
-    for name, value in zip(NAMES, LOW + (HIGH - LOW) * fit.x):
+        result = fit(np.array([0.6, 0.5, 0.95, 0.4, 0.45]), pool.map)
+    for name, value in zip(NAMES, LOW + (HIGH - LOW) * result.x):
         print(f"{name:12} {value:.4f}")
-    print("加权残差：", np.round(fit.fun, 2))
+    print("加权残差：", np.round(result.fun, 2))
 
 
 if __name__ == "__main__":
